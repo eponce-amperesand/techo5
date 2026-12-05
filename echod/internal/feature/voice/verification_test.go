@@ -9,6 +9,7 @@ import (
 	esphome "github.com/ygelfand/go-esphome-device"
 	"github.com/ygelfand/go-esphome-device/api"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/activity"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/agc"
 )
@@ -85,8 +86,20 @@ func TestVerifiedPumpKeepsPrefixAndCommandOnNegotiatedChannels(t *testing.T) {
 }
 
 func TestVerifiedVerdictRevealsOnlyAcceptedTurns(t *testing.T) {
-	for _, accept := range []bool{true, false} {
+	original := verifiedChime
+	t.Cleanup(func() { verifiedChime = original })
+	for _, tt := range []struct {
+		accept bool
+		tone   config.Tone
+		chimes int
+	}{{true, config.ToneChirp, 1}, {false, config.ToneChirp, 0}, {true, config.ToneNone, 0}} {
+		accept := tt.accept
 		c := idleTurn(t)
+		if err := config.Set().Wake(0).Tone(tt.tone); err != nil {
+			t.Fatal(err)
+		}
+		chimes := 0
+		verifiedChime = func() { chimes++ }
 		c.phase = phaseListening
 		c.verifying = true
 		c.be = c.ha
@@ -107,6 +120,10 @@ func TestVerifiedVerdictRevealsOnlyAcceptedTurns(t *testing.T) {
 		}
 		if (c.phase == phaseListening) != accept || (c.shown.Phase == phaseListening.String()) != accept {
 			t.Fatalf("verdict %v showed %q, phase %v", accept, c.shown.Phase, c.phase)
+		}
+		c.handle(event{kind: evWakeEnd}) // A duplicate or late verdict must not chime.
+		if chimes != tt.chimes {
+			t.Fatalf("accepted %v, tone %v: made %d chimes, want %d", accept, tt.tone, chimes, tt.chimes)
 		}
 		if accept {
 			c.idle("test", activity.Canceled)

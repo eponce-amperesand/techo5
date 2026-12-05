@@ -12,8 +12,9 @@ verification. Keep the current firmware to hand before testing.
   Assistant requested wake audio, only the winning Echo sends a short slice of
   microphone history with the command that follows. The verifier adds no
   continuous audio stream.
-- The Echo shows listening and ducks media after acceptance, without a wake
-  tone. A rejected wake ends quietly. Button and direct-pipeline turns keep
+- The Echo shows listening and ducks media after acceptance. If the slot has a
+  wake tone enabled, it plays a short confirmation without pausing the stream.
+  A rejected wake ends quietly. Button and direct-pipeline turns keep
   their existing behavior. The legacy wake-confirmation path stays available
   when Home Assistant does not request wake audio.
 

@@ -9,6 +9,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/agc"
 )
 
@@ -89,7 +90,13 @@ func (c *conversation) acceptVerifiedWake() {
 	c.hold(true)
 	c.enter(phaseListening)
 	c.showListeningEffect()
+	if wakeword.Tones(c.slot, false) {
+		verifiedChime()
+	}
 }
+
+// Overlay a short confirmation without pausing or trimming incoming speech.
+var verifiedChime = func() { speaker.Get().Beep(1170, 65, 0.11) }
 
 func (c *conversation) showListeningEffect() {
 	if effect := wakeword.Effect(c.slot); effect != "" {
