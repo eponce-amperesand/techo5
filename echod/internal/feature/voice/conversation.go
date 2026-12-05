@@ -98,6 +98,7 @@ const (
 	evEffect                          // an effect asked for the step the turn is in (c.effect, askEffect)
 	evWakeStart                       // Home Assistant's wake word engine is listening (hawake.go)
 	evWakeEnd                         // and has heard the word
+	evWakeRejected                    // Voice Support did not confirm a local wake
 	evUnconfirmed                     // a wake asked about was not heard in time
 	evCandidate                       // a wake the device was not sure of (event.slot, event.peak)
 	evCandidateStart                  // the score of one going over the confirm threshold, before it is known (event.slot)
@@ -236,7 +237,8 @@ type conversation struct {
 	visible atomic.Int32
 
 	// Below here belongs to the run goroutine alone.
-	phase phase
+	phase     phase
+	verifying bool
 
 	// slot is the wake word slot that owns the turn, which decides the tone, the animation and the
 	// pipeline. A wake from another slot takes it over rather than being ignored, so the feedback
@@ -1026,6 +1028,12 @@ func (c *conversation) turnEvent(e event) {
 		c.idle("cut off", activity.Canceled)
 
 	case evError:
+		if c.verifying && e.code == errDuplicate {
+			c.clearPending()
+			c.turn.Cancels(activity.AnsweredElsewhere)
+			c.idle("answered elsewhere", activity.Canceled)
+			return
+		}
 		// Two devices in earshot both hear the wake word and both start a turn. Home Assistant keeps the
 		// first and refuses the rest, so this arrives on every device that lost — which is not a failure
 		// of any of them, and a chime and a red ring say the opposite to the room. It ends the turn and
@@ -1279,6 +1287,8 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	// that pause still counts as playing (video.Running).
 	c.overVideo = videoRunning()
 	c.closing, c.closingExact = false, false
+	captured := c.captureVerification(n, c.be)
+	c.verifying = captured != nil
 	// Counted from the wake word: a turn it opens starts again, a follow-up is one more in a row.
 	if n.followUp {
 		c.followUps++
@@ -1293,7 +1303,9 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	// The chime is never ducked, whether it plays after this or played at the word (#727): it is mixed
 	// into the speaker's own queue, and ducking rewrites only the track's (speaker.Bed), so it sounds at
 	// its own level rather than being faded along with the track underneath it.
-	c.hold(true)
+	if !c.verifying {
+		c.hold(true)
+	}
 
 	// A follow-up chimes like the wake word that started the conversation, unless the slot has been
 	// told a follow-up should be silent: the microphone is open again with nothing said to say so. It
@@ -1301,7 +1313,7 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	//
 	// A wake word that chimed as it was heard, while the devices decided which of them answers, has
 	// had its sound (#727): a second would be heard as a second turn, and would land on the request.
-	if n.chimed.IsZero() {
+	if !c.verifying && n.chimed.IsZero() {
 		wakeChime(slot, n.followUp)
 	}
 	if !n.followUp {
@@ -1332,7 +1344,9 @@ func (c *conversation) start(n nextTurn) (started bool) {
 		if n.afterWatch && slot == 0 {
 			asked = ""
 		}
-		if rt, ok := be.(*rtBackend); ok {
+		if captured != nil {
+			c.send("verify wake", func() error { return be.(ha).StartVerified(asked, captured.request) })
+		} else if rt, ok := be.(*rtBackend); ok {
 			if n.rtResume {
 				// Reuse the session kept open from the last turn (#487): its context, tools and lockout carry
 				// over, and the day's minutes go on counting from when it opened. The generation is captured
@@ -1354,13 +1368,15 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	}
 
 	c.shown = State{}
-	c.enter(phaseListening)
+	if c.verifying {
+		c.phase = phaseListening
+		c.visible.Store(int32(phaseListening))
+	} else {
+		c.enter(phaseListening)
+		c.showListeningEffect()
+	}
 	c.turn.Listening()
 	c.reply = reply{}
-
-	if effect := wakeword.Effect(slot); effect != "" {
-		c.claim.Play(led.LookFor(effect, c.phase.String()), c.ring.Base())
-	}
 
 	c.arm(c.listenFor(n))
 	// A wake word's turn opens a moment after the word was heard (the mute check, the ducking, the
@@ -1386,7 +1402,7 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	if !n.chimed.IsZero() {
 		history = sinceChime(history, max(c.now().Sub(n.chimed), 0))
 	}
-	c.startAudio(slot, n.followUp, hadAudio(n), history, afterAsk, n.chimed)
+	c.startAudio(slot, n.followUp, hadAudio(n), history, afterAsk, n.chimed, captured)
 	// The phrase is logged for a follow-up too, because it is what chose the pipeline — not because
 	// anyone said it.
 	slog.Info("turn started", "slot", slot+1, "phrase", phrase, "follow_up", n.followUp, "on_ha", n.continued,
@@ -1575,6 +1591,7 @@ func (c *conversation) speakReply(url string, early, offered bool) {
 // for a turn to end cannot quietly report itself as one of the old ones.
 func (c *conversation) idle(why string, how activity.Ending) {
 	was := c.phase
+	c.verifying = false
 	replyID := c.reply.id
 	c.replyingID.Store(0)
 	c.stopStreaming()
@@ -1886,6 +1903,8 @@ func (c *conversation) pipeline(e esphome.PipelineEvent) {
 		c.post(event{kind: evWakeStart})
 	case api.VoiceAssistantEvent_VOICE_ASSISTANT_WAKE_WORD_END:
 		c.post(event{kind: evWakeEnd})
+	case api.VoiceAssistantEvent_VOICE_ASSISTANT_WAKE_WORD_REJECTED:
+		c.post(event{kind: evWakeRejected})
 	case api.VoiceAssistantEvent_VOICE_ASSISTANT_ERROR:
 		c.post(event{kind: evError, code: e.Data["code"], msg: e.Data["message"]})
 	}
@@ -1960,7 +1979,7 @@ func audioSettings() *api.VoiceAssistantAudioSettings {
 // startAudio begins sending microphone frames. The streamer only reads, so it needs no coordination
 // beyond being told to stop. continued is a run that has had the audio up to now already; afterAsk is
 // the tail of history since a confirmed candidate was asked about (#832), zero otherwise.
-func (c *conversation) startAudio(slot int, followUp, continued bool, history, afterAsk time.Duration, chimed time.Time) {
+func (c *conversation) startAudio(slot int, followUp, continued bool, history, afterAsk time.Duration, chimed time.Time, captured *wakeCapture) {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.stopAudio = cancel
 
@@ -1976,6 +1995,11 @@ func (c *conversation) startAudio(slot int, followUp, continued bool, history, a
 	safe.Go("turn audio", func() {
 		defer streams.Done()
 		defer listened()
+		if captured != nil {
+			defer captured.close()
+			c.pump(ctx, be, slot, false, false, false, id, -1, 0, captured.pre, captured.frames, captured)
+			return
+		}
 		c.stream(ctx, be, slot, followUp, continued, id, history, afterAsk, chimed)
 	})
 }
@@ -2013,7 +2037,7 @@ func (c *conversation) stream(ctx context.Context, be backend, slot int, followU
 	}
 	hold := holdsForTone(slot, followUp)
 	slog.Info("turn: wake sound", "tone", wakeword.Tones(slot, followUp), "held", hold, "history_ms", len(pre)*1000/mic.Rate)
-	c.pump(ctx, be, slot, followUp, continued, hold, id, ago, afterAsk, pre, frames)
+	c.pump(ctx, be, slot, followUp, continued, hold, id, ago, afterAsk, pre, frames, nil)
 }
 
 // captureLag is how far behind the room the newest frame of the history is when it is handed out: up to
@@ -2148,7 +2172,7 @@ func toneEnds(slot int, followUp bool) time.Duration {
 // the turn opens comes after all of the history; one played at the word, while the devices decided
 // which of them answers, is inside it, and what was said after it is history the turn would otherwise
 // drop (without the canceller) or hear while it was still deaf to the sound (with it).
-func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp, continued, hold bool, id string, chimed, afterAsk time.Duration, pre []int16, frames <-chan []int16) {
+func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp, continued, hold bool, id string, chimed, afterAsk time.Duration, pre []int16, frames <-chan []int16, verified *wakeCapture) {
 	buf := make([]byte, 0, mic.FrameSamples*2)
 
 	// early is a sound already played, and over where it stops mattering to the microphones, in
@@ -2166,7 +2190,13 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 
 	// What Home Assistant's speech-to-text gets leveled, beside what it gets as heard (assist.go), and
 	// set from the history as it was heard, wake word and all, before any of it is held back.
-	lv := c.assistLeveler(be)
+	var prefix int
+	var lv *agc.AGC
+	if verified != nil {
+		prefix, lv = verified.prefix, verified.leveler
+	} else {
+		lv = c.assistLeveler(be)
+	}
 	if lv != nil {
 		lv.Prime(pre, mic.Rate)
 		defer func() {
@@ -2207,7 +2237,7 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 	// The same when the device has been told to leave it to Home Assistant.
 	//
 	// The direct pipeline and realtime voice have nobody else to decide (deviceEnds).
-	acts := deviceEnds(be, followUp)
+	acts := verified == nil && deviceEnds(be, followUp)
 	ep := endpoint.New(endpointSettings())
 	var sent int
 	var endpointAt float64
@@ -2298,7 +2328,7 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 		}
 		see(pre[preAsk:])
 	} else {
-		see(pre)
+		see(pre[prefix:])
 	}
 
 	// A run Home Assistant's engine heard the word in has had all of it, and is already listening to
@@ -2315,13 +2345,17 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 
 	if len(pre) > 0 {
 		buf = encode(buf, pre)
-		recording.Get().Frame(buf)
+		if 2*prefix < len(buf) {
+			recording.Get().Frame(buf[2*prefix:])
+		}
 
 		if lv != nil {
 			leveled = append(leveled[:0], pre...)
 			lv.Process(leveled)
 			lbuf = encode(lbuf[:0], leveled)
 			c.sendHistory2(ctx, be.(ha), lbuf, buf)
+		} else if verified != nil {
+			c.sendHistory2(ctx, be.(ha), buf, buf)
 		} else {
 			c.sendHistory(ctx, be, buf)
 		}
@@ -2400,6 +2434,8 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 				lv.Process(leveled)
 				lbuf = encode(lbuf[:0], leveled)
 				c.sendAudio2(be.(ha), lbuf, buf)
+			} else if verified != nil {
+				c.sendAudio2(be.(ha), buf, buf)
 			} else {
 				c.sendAudio(be, buf)
 			}

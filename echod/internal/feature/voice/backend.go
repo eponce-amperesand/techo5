@@ -36,6 +36,7 @@ type ha struct {
 	watch    func(phrase string) error
 	ready    func() bool
 	start    func(phrase string) error
+	verify   func(phrase string, w esphome.WakeWordAudio) error
 	send     func(data, data2 []byte) error
 	finished func(ok bool) error
 }
@@ -52,6 +53,13 @@ func (h ha) Start(phrase string) error {
 		return h.start(phrase)
 	}
 	return h.vs.StartTurn(phrase, audioSettings())
+}
+
+func (h ha) StartVerified(phrase string, w esphome.WakeWordAudio) error {
+	if h.verify != nil {
+		return h.verify(phrase, w)
+	}
+	return h.vs.StartTurnFromWakeWord(phrase, audioSettings(), w)
 }
 
 func (h ha) Audio(frame []byte) error {

@@ -106,7 +106,11 @@ var streamed atomic.Bool
 // Wanted is the voice features the device would offer a connection now: the speaker only where a
 // reply's url could not be fetched and replies play here.
 func Wanted() esphome.VoiceFeature {
-	return FeaturesFor(urlUnreachable.Load() && !config.Get().Brain.RepliesElsewhere())
+	f := FeaturesFor(urlUnreachable.Load() && !config.Get().Brain.RepliesElsewhere())
+	if verificationEnabled() {
+		f |= esphome.FeatureWakeWordAudio
+	}
+	return f
 }
 
 // Offer is the voice features to tell the next connection about (Wanted). Home Assistant reads them
@@ -375,6 +379,9 @@ func (v *Voice) ChimeNow(slot int) time.Time {
 		return time.Time{}
 	}
 	if muted, err := mute.Get().Muted(); err == nil && muted {
+		return time.Time{}
+	}
+	if _, ok := v.turn.verificationID(slot); ok {
 		return time.Time{}
 	}
 	wakeChime(slot, false)

@@ -11,6 +11,7 @@ import (
 	"github.com/ygelfand/go-esphome-device/api"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/activity"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/ring"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
@@ -311,7 +312,7 @@ func (c *conversation) startWatch(phrase string) error {
 func (c *conversation) watchEvent(e event) bool {
 	switch e.kind {
 	case evWatch:
-		if config.Get().Wake.OnHA.Confirm && c.micBusy() {
+		if (config.Get().Wake.OnHA.Confirm || verificationEnabled()) && c.micBusy() {
 			c.busyAt = c.now()
 		}
 		return true
@@ -335,7 +336,18 @@ func (c *conversation) watchEvent(e event) bool {
 		return true
 
 	case evWakeEnd:
+		if c.verifying && !c.lateRun {
+			c.acceptVerifiedWake()
+			return true
+		}
 		c.heardOnHA()
+		return true
+
+	case evWakeRejected:
+		if c.verifying && !c.lateRun {
+			c.clearPending()
+			c.idle("wake word not verified", activity.NoSpeech)
+		}
 		return true
 
 	case evPeerConfirmed:
@@ -680,8 +692,9 @@ func (c *conversation) closeRun() {
 // the wake word stage carries no phrase (openWatch), which reaches the first pipeline.
 func (c *conversation) confirm(slot int, peak float64) {
 	on := config.Get().Wake.OnHA
+	_, verifying := c.verificationID(slot)
 	switch {
-	case !on.Confirm || slot != 0:
+	case verifying || !on.Confirm || slot != 0:
 		return
 	case c.phase != phaseIdle || c.watch != nil || c.deciding != nil || c.pending != nil || c.draining || c.grace != nil:
 		slog.Debug("wake candidate not asked about, busy", "slot", slot+1, "phase", c.phase)
@@ -740,8 +753,9 @@ func (c *conversation) confirm(slot int, peak float64) {
 // before telling the others of one.
 func (c *conversation) mayConfirm(slot int) bool {
 	on := config.Get().Wake.OnHA
+	_, verifying := c.verificationID(slot)
 	switch {
-	case !on.Confirm || slot != 0:
+	case verifying || !on.Confirm || slot != 0:
 		return false
 	case c.phase != phaseIdle || c.watch != nil || c.deciding != nil || c.pending != nil || c.draining || c.grace != nil:
 		return false
@@ -760,8 +774,9 @@ func (c *conversation) mayConfirm(slot int) bool {
 // any wake does, so nothing said to the device is lost to the setting: unlike confirm, the spacing between
 // questions doesn't hold it back, since a wake over the threshold is not a steady sound near the word.
 func (c *conversation) confirmFaint(slot int, at time.Time, heard wakeClarity) bool {
+	_, verifying := c.verificationID(slot)
 	switch {
-	case slot != 0 || config.Get().Wake.OnHA.FaintBelow() <= 0:
+	case verifying || slot != 0 || config.Get().Wake.OnHA.FaintBelow() <= 0:
 		return false
 	case c.phase != phaseIdle || c.watch != nil || c.deciding != nil || c.pending != nil || c.draining || c.grace != nil:
 		slog.Info("faint wake not asked about, busy; answering it", "phase", c.phase)

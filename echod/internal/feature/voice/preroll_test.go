@@ -55,7 +55,7 @@ func runWith(t *testing.T, tone config.Tone, cancel bool, chimed time.Duration, 
 		ch <- f
 	}
 	close(ch)
-	c.pump(context.Background(), be, 0, false, false, holdsForTone(0, false), "turn", chimed, 0, pre, ch)
+	c.pump(context.Background(), be, 0, false, false, holdsForTone(0, false), "turn", chimed, 0, pre, ch, nil)
 	for len(c.out) > 0 {
 		_ = (<-c.out)()
 	}
@@ -374,7 +374,7 @@ func TestConfirmedCandidateHistoryReachesBeforeTheAskAndHoldsEndpoint(t *testing
 	be := &sink{}
 	ch := make(chan []int16)
 	close(ch)
-	c.pump(context.Background(), be, 0, false, false, false, "turn", -1, 500*time.Millisecond, pre, ch)
+	c.pump(context.Background(), be, 0, false, false, false, "turn", -1, 500*time.Millisecond, pre, ch, nil)
 	for len(c.events) > 0 {
 		if (<-c.events).kind == evSpokeEnd {
 			t.Fatal("pause inside pre-ask history ended the turn while the user was still speaking")
@@ -384,7 +384,7 @@ func TestConfirmedCandidateHistoryReachesBeforeTheAskAndHoldsEndpoint(t *testing
 	ch2 := make(chan []int16, 1)
 	ch2 <- voiceAt(8, 20)
 	close(ch2)
-	c.pump(context.Background(), be, 0, false, false, false, "turn", -1, 500*time.Millisecond, pre, ch2)
+	c.pump(context.Background(), be, 0, false, false, false, "turn", -1, 500*time.Millisecond, pre, ch2, nil)
 	ended := false
 	for len(c.events) > 0 {
 		if (<-c.events).kind == evSpokeEnd {
