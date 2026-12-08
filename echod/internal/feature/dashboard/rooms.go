@@ -198,6 +198,9 @@ func describeIn(e hass.LiveEntity, name string, precision map[string]int, ha *ha
 		}
 	case "climate":
 		t.Value = climateValue(e)
+		if c := climateNow(e); c.HasRange && e.State != "off" {
+			t.ClimateRange = trimNumber(c.Low) + "\u2013" + trimNumber(c.High) + "\u00b0"
+		}
 	case "media_player":
 		t.Value = title(e.State)
 		// Idle too: Music Assistant stops a group it cannot pause, and a play then takes its queue up

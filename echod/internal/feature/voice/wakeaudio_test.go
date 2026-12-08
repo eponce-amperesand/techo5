@@ -1139,6 +1139,46 @@ func TestTurnRecordingExcludesWakeAudio(t *testing.T) {
 // After VOICE_ASSISTANT_WAKE_WORD_REJECTED (13) ends an HA turn quietly, the conversation drains
 // until the rejected run's RUN_END (or drainFor), so an immediate new wake survives the old
 // RUN_END rather than being closed by it.
+func TestVerifiedChimeOnlyAfterSpeechToTextStarts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  eventKind
+		mute bool
+		want int
+	}{
+		{"accepted", evVerificationPassed, false, 1},
+		{"rejected", evWakeRejected, false, 0},
+		{"tones disabled", evVerificationPassed, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newWakeRig(t, "Home Assistant 2026.12.1")
+			r.wakeWordAudio.Store(true)
+			r.ring = filledSamples(2*mic.Rate, 200)
+			if !tc.mute {
+				if err := config.Set().Wake(0).Tone(config.ToneChirp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old := verifiedChime
+			t.Cleanup(func() { verifiedChime = old })
+			count := 0
+			verifiedChime = func() { count++ }
+			wakeChime = func(int, bool) { t.Error("ordinary chime played before verification") }
+			r.handle(event{kind: evStart, slot: 0, woke: true, at: r.at})
+			r.handle(event{kind: evWakeEnd})
+			if count != 0 || !r.verifiedChimePending {
+				t.Fatal("verification stage completed before Home Assistant accepted speech")
+			}
+			r.handle(event{kind: tc.end})
+			r.handle(event{kind: evVerificationPassed})
+			if count != tc.want {
+				t.Errorf("played %d verification chimes, want %d", count, tc.want)
+			}
+			r.drain()
+		})
+	}
+}
+
 func TestWakeRejectionDrainsBeforeNewWake(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

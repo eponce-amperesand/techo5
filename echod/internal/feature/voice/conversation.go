@@ -77,42 +77,43 @@ func (p phase) String() string {
 type eventKind int
 
 const (
-	evStart          eventKind = iota // a wake word fired, or something asked for a turn
-	evHeard                           // Home Assistant has heard enough
-	evReplyText                       // a reply is coming
-	evReplyURL                        // the reply can be fetched whole
-	evStreamStart                     // reply audio is about to arrive over the API
-	evStreamAudio                     // a chunk of it
-	evStreamEnd                       // all of it has been sent
-	evPlayed                          // the reply has finished playing
-	evRunEnd                          // Home Assistant closed the run
-	evError                           // the pipeline failed
-	evCancel                          // the user gave up on it
-	evTimeout                         // Home Assistant never closed the run
-	evPending                         // a turn held back for the last one to close has waited long enough
-	evPlaying                         // the reply (event.reply) has audio, so the pipeline owes nothing more
-	evContinue                        // Home Assistant wants the answer to a question it just asked
-	evSpeaking                        // VAD detected speech has started
-	evSpokeEnd                        // the device heard the speaker finish; text is the turn's id
-	evLookHere                        // the answer put something on the screen: no listening again after it
-	evCutOff                          // another sound took the speaker from the reply (event.reply)
-	evEffect                          // an effect asked for the step the turn is in (c.effect, askEffect)
-	evWakeStart                       // Home Assistant's wake word engine is listening (hawake.go)
-	evWakeEnd                         // and has heard the word
-	evWakeRejected                    // Home Assistant's check of the wake word said it wasn't (D912)
-	evUnconfirmed                     // a wake asked about was not heard in time
-	evCandidate                       // a wake the device was not sure of (event.slot, event.peak)
-	evCandidateStart                  // the score of one going over the confirm threshold, before it is known (event.slot)
-	evFaint                           // a wake won with a low nearest-device score (event.slot, event.at, event.then)
-	evWatch                           // something a stream to Home Assistant depends on may have changed
-	evRunStart                        // Home Assistant opened a run (event.url: where its reply will be)
-	evEarlyReply                      // the reply can be fetched while the agent is still writing it
-	evAnnouncing                      // an announcement that asks for an answer is being said (event.text)
-	evAnnounced                       // and was cut off, so no answer follows
-	evScored                          // the peak a wake word reached (event.slot, event.peak)
-	evContested                       // the devices decided on a wake Home Assistant confirmed (event.gen, event.answer)
-	evPeerConfirmed                   // another device's wake was confirmed by Home Assistant (event.text)
-	evWakeDropped                     // wake word audio could not be sent (queue full or subscription changed); text is the turn's id
+	evStart              eventKind = iota // a wake word fired, or something asked for a turn
+	evHeard                               // Home Assistant has heard enough
+	evReplyText                           // a reply is coming
+	evReplyURL                            // the reply can be fetched whole
+	evStreamStart                         // reply audio is about to arrive over the API
+	evStreamAudio                         // a chunk of it
+	evStreamEnd                           // all of it has been sent
+	evPlayed                              // the reply has finished playing
+	evRunEnd                              // Home Assistant closed the run
+	evError                               // the pipeline failed
+	evCancel                              // the user gave up on it
+	evTimeout                             // Home Assistant never closed the run
+	evPending                             // a turn held back for the last one to close has waited long enough
+	evPlaying                             // the reply (event.reply) has audio, so the pipeline owes nothing more
+	evContinue                            // Home Assistant wants the answer to a question it just asked
+	evSpeaking                            // VAD detected speech has started
+	evSpokeEnd                            // the device heard the speaker finish; text is the turn's id
+	evLookHere                            // the answer put something on the screen: no listening again after it
+	evCutOff                              // another sound took the speaker from the reply (event.reply)
+	evEffect                              // an effect asked for the step the turn is in (c.effect, askEffect)
+	evWakeStart                           // Home Assistant's wake word engine is listening (hawake.go)
+	evWakeEnd                             // and has heard the word
+	evVerificationPassed                  // the accepted run reached speech-to-text
+	evWakeRejected                        // Home Assistant's check of the wake word said it wasn't (D912)
+	evUnconfirmed                         // a wake asked about was not heard in time
+	evCandidate                           // a wake the device was not sure of (event.slot, event.peak)
+	evCandidateStart                      // the score of one going over the confirm threshold, before it is known (event.slot)
+	evFaint                               // a wake won with a low nearest-device score (event.slot, event.at, event.then)
+	evWatch                               // something a stream to Home Assistant depends on may have changed
+	evRunStart                            // Home Assistant opened a run (event.url: where its reply will be)
+	evEarlyReply                          // the reply can be fetched while the agent is still writing it
+	evAnnouncing                          // an announcement that asks for an answer is being said (event.text)
+	evAnnounced                           // and was cut off, so no answer follows
+	evScored                              // the peak a wake word reached (event.slot, event.peak)
+	evContested                           // the devices decided on a wake Home Assistant confirmed (event.gen, event.answer)
+	evPeerConfirmed                       // another device's wake was confirmed by Home Assistant (event.text)
+	evWakeDropped                         // wake word audio could not be sent (queue full or subscription changed); text is the turn's id
 )
 
 type event struct {
@@ -381,7 +382,8 @@ type conversation struct {
 	// arrives is the run before's. Taken for the new turn's, a chunk of the old reply had it replying
 	// before anything was said, which ended its audio, so Home Assistant heard nothing and the turn
 	// closed, the ring dark, within 30 ms of opening.
-	runTail, lateRun bool
+	runTail, lateRun     bool
+	verifiedChimePending bool
 
 	// nextConfirm is the soonest another wake may be asked about, and confirmGap the wait after this
 	// one: it grows with every wake Home Assistant did not hear, so a steady sound near the word is
@@ -727,7 +729,7 @@ func (c *conversation) handle(e event) {
 func ofRun(k eventKind) bool {
 	switch k {
 	case evHeard, evSpeaking, evReplyText, evReplyURL, evEarlyReply, evContinue,
-		evStreamStart, evStreamAudio, evStreamEnd, evRunEnd:
+		evStreamStart, evStreamAudio, evStreamEnd, evRunEnd, evVerificationPassed:
 		return true
 	}
 	return false
@@ -747,6 +749,13 @@ func (c *conversation) turnEvent(e event) {
 		return
 	}
 	switch e.kind {
+	case evVerificationPassed:
+		if c.verifiedChimePending {
+			c.verifiedChimePending = false
+			if wakeword.Tones(c.slot, false) {
+				verifiedChime()
+			}
+		}
 	case evScored:
 		c.scored(e.slot, e.peak, e.at)
 
@@ -1408,9 +1417,6 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	//
 	// A wake word that chimed as it was heard, while the devices decided which of them answers, has
 	// had its sound (#727): a second would be heard as a second turn, and would land on the request.
-	if n.chimed.IsZero() {
-		wakeChime(slot, n.followUp)
-	}
 	if !n.followUp {
 		c.log.Woke(phrase)
 	}
@@ -1562,6 +1568,10 @@ func (c *conversation) start(n nextTurn) (started bool) {
 		if !n.chimed.IsZero() {
 			history = sinceChime(history, max(c.now().Sub(n.chimed), 0))
 		}
+	}
+	c.verifiedChimePending = n.chimed.IsZero() && wakeSamples > 0
+	if n.chimed.IsZero() && !c.verifiedChimePending {
+		wakeChime(slot, n.followUp)
 	}
 	c.startAudio(slot, n.followUp, hadAudio(n), history, afterAsk, n.chimed, preAudio)
 	// The phrase is logged for a follow-up too, because it is what chose the pipeline — not because
@@ -1764,6 +1774,7 @@ func (c *conversation) idle(why string, how activity.Ending) {
 	c.closing, c.closingExact = false, false
 	// What comes now is past any turn: nothing is waiting on its own run's start.
 	c.lateRun = false
+	c.verifiedChimePending = false
 
 	if was != phaseIdle {
 		if rt, ok := c.be.(*rtBackend); ok {
@@ -2042,6 +2053,8 @@ func (c *conversation) phraseFor(slot int) (string, bool) {
 // it does nothing but translate.
 func (c *conversation) pipeline(e esphome.PipelineEvent) {
 	switch e.Type {
+	case api.VoiceAssistantEvent_VOICE_ASSISTANT_STT_START:
+		c.post(event{kind: evVerificationPassed})
 	case api.VoiceAssistantEvent_VOICE_ASSISTANT_STT_END:
 		c.post(event{kind: evHeard, text: e.Data["text"]})
 	case api.VoiceAssistantEvent_VOICE_ASSISTANT_STT_VAD_START:
@@ -2125,6 +2138,9 @@ func (c *conversation) wokeAt(slot int, at time.Time, heard wakeClarity, chimed 
 
 // wakeChime plays a turn's wake sound; a test stands in to count them.
 var wakeChime = wakeword.Chime
+
+// A verifier's verdict arrives after audio is already flowing. Do not pause or trim the command.
+var verifiedChime = func() { speaker.Get().Beep(1170, 65, 0.11) }
 
 // wakeClarity is how far a wake word stood out from the room here, in dB, as Nearest device measured it to
 // weigh the wake against the other devices (#727). measured is false for a wake it did not weigh, Nearest

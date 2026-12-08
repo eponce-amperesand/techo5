@@ -480,7 +480,9 @@ func (d *Display) handleTapped(x, y int, streamed bool) bool {
 func (r *renderer) drawnDashboard(s scene) {
 	r.dashSlideshow = s.slideshow
 	defer func() { r.dashSlideshow = nil }()
-	r.dashPage(s.drawn, s.dashScroll, s.dashAdjust, r.dst.Rect, s.dashTiles, s.dashLayout)
+	if !studioEnabled || !r.studioDashboard(s) {
+		r.dashPage(s.drawn, s.dashScroll, s.dashAdjust, r.dst.Rect, s.dashTiles, s.dashLayout)
+	}
 	if !s.dashSheetUp() {
 		r.pressTile(r.palette(s.drawn.Theme)) // under a sheet a finger is on the sheet
 		r.dashHandle(s)

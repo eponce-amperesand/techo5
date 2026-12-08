@@ -45,6 +45,8 @@ var shade = color.RGBA{0x00, 0x00, 0x00, 0x90}
 
 // scene is one frame's worth of facts.
 type scene struct {
+	studioDial studioDialView
+
 	// notifyPulse is how strongly a ringing critical notification's card pulses red (notifyPulse), 0
 	// for none.
 	notifyPulse float64
@@ -385,6 +387,10 @@ type scene struct {
 // renderer draws scenes onto one canvas. Faces are made once: parsing a font is cheap, but
 // building a face at each size is not something to do per frame.
 type renderer struct {
+	studio            studioMotion
+	studioLightDial   studioDialTarget // under zmu
+	studioClimateDial studioDialTarget
+
 	// sheetFrames counts the settings screens drawn, under zmu, for a held stepper to tell a frame
 	// drawn since its step from one that was under way already (zoneFrameAt). The Show's alone: the
 	// Spot's settings have no held stepper.
@@ -730,6 +736,7 @@ func (r *renderer) draw(s scene) {
 	// every tap found it false, put the list away and went to the clock under it, which opened it again.
 	r.appsNext = false
 	defer func() { r.appsDrawn.Store(r.appsNext) }()
+	r.studioPrepare(s)
 	r.useFont()
 	r.marked, r.footAt, r.lcarsDrawn = false, 0, false
 	r.press = s.press
@@ -883,6 +890,8 @@ func (r *renderer) draw(s scene) {
 		return
 	}
 	// The two strips sit over whatever is on the screen rather than taking it: the clock, the music
+	defer r.studioFinish(s)
+	defer r.studioExpandedDial(s)
 	// and the photos all carry on behind them. A call and a ringing alarm are above them, since both
 	// are waiting on somebody.
 	defer func() {
@@ -979,6 +988,10 @@ func (r *renderer) draw(s scene) {
 		return
 	}
 	if s.showWeather {
+		if studioEnabled {
+			r.studioClock(s)
+			return
+		}
 		r.weatherPageKept(s)
 		// The bolt strikes in the gap between today's reading and the five days.
 		r.sky(s.sky, s.now, r.dst.Rect, image.Rect(r.w/2-r.s(80), r.s(70), r.w/2-r.s(10), r.s(400)))
@@ -1270,6 +1283,10 @@ func (r *renderer) clockLeft(hw, gap, aw int) int {
 // the date.
 func (r *renderer) bigClock(s scene) {
 	r.footTop = 0
+	if studioEnabled {
+		r.studioClock(s)
+		return
+	}
 	defer r.styleNameTag(s)
 	defer r.lcarsFrame()
 	bigTimer := timerStyle() == timerBig && len(runningTimers(s)) > 0

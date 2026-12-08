@@ -123,7 +123,11 @@ const (
 )
 
 type Display struct {
-	boost boost // the cores held while the screen is in use (boost.go)
+	studioDial    studioDialState
+	studioPending studioAction // consumed by the render loop, never by the touch reader
+	studioContact studioContact
+	studioSleep   studioSleepTaps
+	boost         boost // the cores held while the screen is in use (boost.go)
 
 	// camButtons is the camera page's action buttons between taps: the one armed (camera_buttons.go).
 	camButtons cameraButtons
@@ -684,8 +688,28 @@ func build() *Display {
 	ambient.Get().Lux.Listen(d.lux)
 	touch.Get().Gestures.Listen(d.gesture)
 	touch.Get().Contacts.Listen(d.panelContact)
-	touch.Get().Landed.Listen(d.fingerLanded)
-	touch.Get().Down.Listen(d.fingerDown)
+	touch.Get().Landed.Listen(func(p touch.Point) {
+		d.fingerLanded(p)
+		d.studioDialPress(image.Pt(p.X, p.Y))
+	})
+	touch.Get().Down.Listen(func(down bool) {
+		d.fingerDown(down)
+		blocked := false
+		if down && studioEnabled && d.r != nil {
+			_, blocked = d.r.studioIdentity()
+		}
+		if !down || blocked {
+			d.mu.Lock()
+			d.studioContact = studioContact{}
+			if blocked {
+				d.studioContact.active, d.studioContact.done = true, true
+			}
+			d.mu.Unlock()
+		}
+		if !down {
+			d.cancelStudioDialContact()
+		}
+	})
 	d.listenPowerKey()
 	mute.Get().LiftedByButton.Listen(func(struct{}) { muteLiftedNote() })
 	go d.watchLink()
@@ -1255,6 +1279,10 @@ func (d *Display) gesture(g touch.Gesture) {
 	updateVisible := d.updateShown(now)
 	on := d.on
 	d.touchedAt = now
+	if studioEnabled && !ringingOrCall && g.Kind == touch.Tap && d.studioSleep.wakeTail(now, image.Pt(g.X, g.Y)) {
+		d.mu.Unlock()
+		return
+	}
 	if updateVisible && on && !ringingOrCall {
 		// The dialog is not modal: a tap puts it away and the install carries on. A swipe or a hold
 		// does nothing rather than reaching the page behind it. A screen that is off still falls
@@ -1297,6 +1325,11 @@ func (d *Display) gesture(g touch.Gesture) {
 		}
 		d.releaseNotice()
 		if g.Kind == touch.Tap {
+			if studioEnabled {
+				d.mu.Lock()
+				d.studioSleep = studioSleepTaps{woke: now, at: image.Pt(g.X, g.Y)}
+				d.mu.Unlock()
+			}
 			d.apply(true, d.ceilingOrDefault(), true)
 			if held {
 				return // the touch only releases the notification: it is what the screen lights up to
@@ -1611,6 +1644,12 @@ func (d *Display) gesture(g touch.Gesture) {
 	}
 
 	// A cue turn's captions over the deck, the dashboard, the music or the clock: a tap on them puts
+	if d.studioNavigate(g) {
+		return
+	}
+	if d.studioDialGesture(g) {
+		return
+	}
 	// them away, and anywhere else is the page's (turn_cue.go).
 	if d.captionsTap(g) {
 		return
@@ -3017,6 +3056,7 @@ func (d *Display) frame() (next time.Duration) {
 	// What of the add-ons is in view is settled as the frame ends, whichever way it ends.
 	d.addonFrameBegin()
 	defer d.addonSettle()
+	d.runStudioNavigation()
 	d.videoPainting, d.vp.dark = false, false
 	d.mu.Lock()
 	on, view, at := d.on, d.view, d.viewAt
@@ -3594,6 +3634,7 @@ func (d *Display) frame() (next time.Duration) {
 	d.mu.Lock()
 	d.callShown = s.callButton
 	d.mu.Unlock()
+	d.studioDialFrame(&s)
 
 	if s.showVideo && s.videoLive {
 		// The picture's own frames go to the panel (paintVideo); the canvas holds only the controls.
@@ -3683,6 +3724,9 @@ func (d *Display) frame() (next time.Duration) {
 		slog.Warn("presenting the frame failed", "err", err)
 	}
 	d.answerShots()
+	if d.r.studioBusy(time.Now()) || s.studioDial.animating {
+		return max(33*time.Millisecond-time.Since(began), 5*time.Millisecond)
+	}
 	if s.updateActive {
 		return 250 * time.Millisecond
 	}

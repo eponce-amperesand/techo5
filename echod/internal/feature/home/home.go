@@ -298,14 +298,25 @@ func (f *Feature) Run(ctx context.Context) error {
 		f.refreshSources()
 		f.refreshPlayers()
 		f.refreshForecast()
+		f.mu.Lock()
+		have, fetched := len(f.forecast) > 0, f.fetched
+		f.mu.Unlock()
+		delay := forecastWait(config.Get().Home.WeatherEntity() != "", have, fetched, time.Now())
 		select {
 		case <-ctx.Done():
 			f.stopWaiting()
 			return nil
 		case <-f.poke:
-		case <-time.After(forecastEvery):
+		case <-time.After(delay):
 		}
 	}
+}
+
+func forecastWait(source, have bool, fetched, now time.Time) time.Duration {
+	if source && (!have || fetched.IsZero() || now.Sub(fetched) > time.Hour) {
+		return 30 * time.Second
+	}
+	return forecastEvery
 }
 
 func (f *Feature) refreshForecast() {
@@ -728,16 +739,21 @@ func (f *Feature) Weather() Weather {
 		return Weather{}
 	}
 	t := hastate.Get()
-	w := Weather{Condition: t.State(entity)}
+	state := t.State(entity)
+	w := Weather{Condition: state}
 	if w.Condition == "unknown" || w.Condition == "unavailable" {
 		w.Condition = ""
 	}
 	// Nothing from Home Assistant: the device's own, when it has fetched some.
 	if w.Condition == "" {
 		w = f.ownWeather()
-	} else if temp, ok := t.Value(entity, "temperature"); ok && temp != "" && temp != "None" {
-		unit, _ := t.Value(entity, "temperature_unit")
-		w.Temp = readingTemp(temp, unit == "°F")
+	}
+	// An unknown sky is common at NWS stations even with a valid observation.
+	if state != "unavailable" && state != "" {
+		if temp, ok := t.Value(entity, "temperature"); ok && temp != "" && temp != "None" {
+			unit, _ := t.Value(entity, "temperature_unit")
+			w.Temp = readingTemp(temp, unit == "°F")
+		}
 		if h, ok := t.Value(entity, "humidity"); ok && h != "" && h != "None" {
 			w.Humidity = whole(h) + "%"
 		}

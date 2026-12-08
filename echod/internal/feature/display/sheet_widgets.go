@@ -47,6 +47,7 @@ type paint struct {
 	// indicator follows the circle's edge.
 	fc    *sheetFaces
 	round bool
+	flat  bool // local Show skin; upstream controls keep their original rendering
 
 	// rowCard is the card the rows are planned for, when a round panel's rows may take more than one
 	// line (row_wrap.go); empty on the Show, whose rows keep one line each.
@@ -1039,6 +1040,20 @@ func (r *paint) controlWidth(card image.Rectangle, row settingRow) int {
 func (r *paint) toggle(right, cy int, on bool) int {
 	half, rad := r.s(17), r.sf(17)
 	track := image.Rect(right-r.s(66), cy-half, right, cy+half)
+	if r.flat {
+		c := color.RGBA{216, 223, 220, 255}
+		if on {
+			c = color.RGBA{43, 136, 92, 255}
+		}
+		r.roundFill(track, rad, c, c)
+		x := track.Min.X + half
+		if on {
+			x = track.Max.X - half
+		}
+		knob := image.Rect(x-r.s(13), cy-r.s(13), x+r.s(13), cy+r.s(13))
+		r.roundFill(knob, r.sf(13), color.RGBA{255, 255, 255, 255}, color.RGBA{255, 255, 255, 255})
+		return track.Min.X
+	}
 	if on {
 		r.roundFill(track, rad, shift(amber, 10), shift(amber, -14))
 	} else {
@@ -1064,6 +1079,10 @@ func (r *paint) stepper(right, cy int, value string) (minusAt, plusAt image.Rect
 	vw := max(r.width(fc.value, value), r.s(80))
 	minus := image.Rect(plus.Min.X-vw-gap-bw, cy-half, plus.Min.X-vw-gap, cy+half)
 	for _, b := range []image.Rectangle{minus, plus} {
+		if r.flat {
+			r.roundFill(b, r.sf(6), surface(5), surface(5))
+			continue
+		}
 		r.roundShadow(b, r.sf(12), r.sf(6), r.s(2), shadowAlpha()*0.7)
 		r.roundFill(b, r.sf(12), surface(7), surface(5))
 		r.roundHighlight(b, r.sf(12))
@@ -1083,8 +1102,10 @@ func (r *paint) choice(right, cy int, value string) int {
 	w := r.width(fc.value, value) + r.s(58)
 	pill := image.Rect(right-w, cy-r.s(20), right, cy+r.s(20))
 	k := r.sk()
-	r.roundFill(pill, r.sf(20), surface(5), surface(4))
-	r.roundStroke(pill, r.sf(20), k, ember)
+	if !r.flat {
+		r.roundFill(pill, r.sf(20), surface(5), surface(4))
+		r.roundStroke(pill, r.sf(20), k, ember)
+	}
 	r.text(fc.value, value, pill.Min.X+r.s(20), cy+r.s(9), cream)
 	x, y := float64(pill.Max.X-r.s(22)), float64(cy)
 	r.aaLine(x-k*4, y-k*7, x+k*3, y, k*2.4, dim)

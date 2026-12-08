@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	neturl "net/url"
 	"os"
@@ -415,7 +416,20 @@ type forecastEntry struct {
 
 // Forecast is the daily forecast for a weather entity, as many days as it gives.
 func (c *Client) Forecast(entity string) ([]Day, error) {
-	return c.forecastOf(entity, "daily")
+	kind := "daily"
+	// NWS exposes day/night periods, not daily forecasts. Ask its advertised
+	// capability instead of repeatedly calling an unsupported service type.
+	if raw, err := c.do("GET", "/api/states/"+neturl.PathEscape(entity), nil); err == nil {
+		var state struct {
+			Attributes struct {
+				Features int `json:"supported_features"`
+			} `json:"attributes"`
+		}
+		if json.Unmarshal(raw, &state) == nil && state.Attributes.Features&1 == 0 && state.Attributes.Features&4 != 0 {
+			kind = "twice_daily"
+		}
+	}
+	return c.forecastOf(entity, kind)
 }
 
 // HourlyForecast is the hourly forecast for a weather entity, used for rolling 24-hour High/Low ranges.
@@ -441,7 +455,11 @@ func (c *Client) forecastOf(entity, kind string) ([]Day, error) {
 	if !ok {
 		return nil, fmt.Errorf("hass: no forecast for %s", entity)
 	}
-	return forecastDays(fc.Forecast, forecastStep(kind)), nil
+	days := forecastDays(fc.Forecast, forecastStep(kind))
+	if kind == "twice_daily" {
+		days = combineForecastPeriods(days)
+	}
+	return days, nil
 }
 
 // forecastDays is a forecast's entries as Days. step is how far apart entries are meant to be, for
@@ -478,6 +496,30 @@ func forecastDays(list []forecastEntry, step time.Duration) []Day {
 		}
 		d.Night = f.IsDaytime != nil && !*f.IsDaytime
 		days = append(days, d)
+	}
+	return days
+}
+
+// combineForecastPeriods keeps a missing day or night temperature explicitly unknown.
+func combineForecastPeriods(periods []Day) []Day {
+	var days []Day
+	for _, p := range periods {
+		if len(days) == 0 || days[len(days)-1].When.Format("2006-01-02") != p.When.Format("2006-01-02") {
+			days = append(days, Day{When: p.When, Condition: p.Condition, Night: p.Night,
+				High: math.NaN(), Low: math.NaN(), Rain: -1})
+		}
+		d := &days[len(days)-1]
+		if p.Night {
+			if p.HasHigh {
+				d.Low, d.HasLow = p.High, true
+			}
+		} else {
+			d.Condition, d.Night = p.Condition, false
+			if p.HasHigh {
+				d.High, d.HasHigh = p.High, true
+			}
+		}
+		d.Rain = max(d.Rain, p.Rain)
 	}
 	return days
 }

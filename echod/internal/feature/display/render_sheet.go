@@ -16,6 +16,10 @@ import (
 // settingsPage draws the whole settings screen: sel is the category on the rail, v the card, and pick
 // a list of choices open over it (scrolled by pickScroll pixels when long), or nil.
 func (r *renderer) settingsPage(sel category, v cardView, pick *pickerView, pickScroll int) {
+	if studioEnabled {
+		r.studioSettings(sel, v, pick, pickScroll)
+		return
+	}
 	fc := r.faces()
 	r.pending = r.pending[:0]
 	// The part kept between frames is drawn with no finger on it, or a press would stay in the copy;

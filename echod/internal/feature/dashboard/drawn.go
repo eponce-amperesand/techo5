@@ -30,13 +30,14 @@ import (
 type Tile struct {
 	// Entity is the entity the tile shows, when it shows one: what a long press on it opens a sheet
 	// for (a light's colors, a media player's music).
-	Entity string
-	Name   string
-	Icon   string // an mdi name
-	Value  string // what it is doing, in words: "On · 60%", "Closed", "72°"
-	On     bool   // lit, open, playing: drawn in the accent color
-	Gone   bool   // unavailable
-	Tap    *Action
+	Entity       string
+	Name         string
+	ClimateRange string // Low and high targets when there is no single setpoint.
+	Icon         string // an mdi name
+	Value        string // what it is doing, in words: "On · 60%", "Closed", "72°"
+	On           bool   // lit, open, playing: drawn in the accent color
+	Gone         bool   // unavailable
+	Tap          *Action
 	// Adjust is a level a finger sliding along the tile sets: a light's brightness, a cover's
 	// position, a thermostat's temperature.
 	Adjust *Adjust
@@ -326,6 +327,11 @@ type session struct {
 	view      Drawn
 	gen       int // f.recent's when the session began (recent.put)
 
+	brightnessLatest  map[string]brightnessWrite
+	brightnessQueue   []string
+	brightnessRunning bool
+	brightnessCancel  context.CancelFunc
+
 	// hold is the page that was up when a tap went to this view, shown instead of this one until it
 	// is ready (ready) or until holdUntil, whichever is first: a view and its picture take a fraction
 	// of a second, and the page between, then "Loading the picture…", only flicker.
@@ -368,7 +374,9 @@ type pending struct {
 	value string // set to a level: shown as this
 	on    bool
 	// keepOn leaves whether the tile is lit alone: a level that is not the thing being on.
-	keepOn bool
+	keepOn               bool
+	lightIntent, numeric bool
+	level                float64
 }
 
 // Drawn is the drawn dashboard for a screen width wide, connecting to Home Assistant if it is not
@@ -553,6 +561,10 @@ func (f *Feature) Tap(a Action) {
 		return
 	}
 	data := serviceData(a)
+	if a.Entity == "light.focos_de_la_casa" && domain == "light" && service == "toggle" && len(data) == 1 && data["entity_id"] == a.Entity {
+		f.TogglePowerLatest(Adjust{Entity: a.Entity, Kind: "brightness"})
+		return
+	}
 	// A media player's play or pause, next and back reach the whole group when Music Assistant plays
 	// there (transportTo). Which player that is takes a look at Home Assistant, so it is worked out with
 	// the call, off the goroutine the finger is on. Only the tile's own player is routed: a card that
@@ -666,7 +678,9 @@ func (s *session) callVia(entity, domain, service string, data map[string]any, p
 		if err := callService(live, ctx, domain, service, data); err != nil {
 			slog.Warn("dashboard: a tap failed", "service", domain+"."+service, "err", err)
 			s.mu.Lock()
-			delete(s.pending, entity)
+			if p != nil && s.pending[entity] == *p {
+				delete(s.pending, entity)
+			}
 			s.mu.Unlock()
 			s.publish()
 		}
@@ -687,6 +701,7 @@ func (s *session) close() {
 
 	s.mu.Lock()
 	s.stopped = true
+	s.discardBrightnessLocked()
 	live := s.live
 	if s.soon != nil {
 		s.soon.Stop()
@@ -768,6 +783,14 @@ func (s *session) once() error {
 	}
 	s.live = live
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.live == live {
+			s.live = nil
+			s.discardBrightnessLocked()
+		}
+		s.mu.Unlock()
+	}()
 
 	lctx, lcancel := context.WithTimeout(ctx, 30*time.Second)
 	need, err := s.src.load(lctx, live)
@@ -825,7 +848,7 @@ func (s *session) once() error {
 		err = live.FollowEntities(fctx, ids, func(e hass.LiveEntity) {
 			s.mu.Lock()
 			s.states[e.ID] = e
-			delete(s.pending, e.ID)
+			s.reconcileLightPending(e)
 			if hours, graphed := s.graphs[e.ID]; graphed {
 				if v, err := strconv.ParseFloat(e.State, 64); err == nil {
 					s.history[e.ID] = keep(append(s.history[e.ID], point{at: time.Now(), v: v}), hours)
@@ -1043,6 +1066,11 @@ func (s *session) pendingOn(t *Tile) {
 		}
 		t.Value = p.value
 		if t.Adjust != nil && t.Adjust.Kind == "brightness" {
+			if p.numeric {
+				a := *t.Adjust
+				a.Value = p.level
+				t.Adjust = &a
+			}
 			t.Value = "On · " + p.value
 			if !p.on {
 				t.Value = "Off"
